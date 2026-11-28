@@ -14,3 +14,6 @@ runs_smoke*.log
 # local Claude Code state
 .claude/settings.local.json
 .claude/.cc-writes
+
+
+.scratch/
