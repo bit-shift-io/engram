@@ -348,3 +348,70 @@ def fact_qa_final_markdown(s: dict) -> str:
         v = s["metrics"].get(n)
         rows.append(f"- WARNING regression gate {n}: {'n/a' if v is None else f'{v:.3f}'}")
     return "\n".join(rows)
+
+
+# ---- readout experiment ledger (scripts/experiment.py) ------------------------------------------
+
+NOISE_F1 = 0.03  # at QA n=200, F1 gaps under this are noise: a floor "pass" needs at least this margin
+
+
+def ledger_row(name: str, config_diff: dict, ev: dict | None, control: dict | None, floor: dict | None,
+               wall_s: float, rationale: str = "", status: str | None = None) -> dict:
+    """One ledger row. ev: {qa: evaluate_qa result, cloze: evaluate_cloze_recall result} or None (no eval,
+    e.g. diverged); optional ev["val"] = the run's last validation row, whose length_ratio (<terse>/<full>)
+    and answer_recall (<full>) score the summary and full-text tasks. floor: cached base-model no-memory QA {n, em, f1}. Status, unless given:
+    done when real F1 >= floor F1 + NOISE_F1, else floor_failed."""
+    row = {"name": name, "config_diff": config_diff, "qa_n": None, "qa": None, "over_control_f1": None,
+           "floor_f1": None, "floor_passed": None, "cloze_recall": None, "length_ratio": None,
+           "answer_recall": None, "no_memory_kl": None, "step_secs": None, "wall_s": wall_s,
+           "status": status, "rationale": rationale}
+    if ev is None:
+        return row
+    qa = ev["qa"]
+    real = qa["real"]["f1"]
+    passed = floor is not None and real >= floor["f1"] + NOISE_F1
+    row.update({"qa_n": qa["n"], "qa": {c: qa[c] for c in ("real", "shuffled", "zeroed")},
+                "over_control_f1": real / control["f1"] if control and control.get("f1") else None,
+                "floor_f1": floor["f1"] if floor else None, "floor_passed": passed,
+                "cloze_recall": ev["cloze"]["real"]["cloze_recall"],
+                "length_ratio": ev.get("val", {}).get("length_ratio"),
+                "answer_recall": ev.get("val", {}).get("answer_recall"),
+                "no_memory_kl": ev.get("val", {}).get("no_memory_kl"),
+                "step_secs": ev.get("val", {}).get("step_secs"),
+                "status": status or ("done" if passed else "floor_failed")})
+    return row
+
+
+def ledger_markdown(rows: list[dict]) -> str:
+    f = lambda v: "-" if v is None else f"{v:.3f}"  # noqa: E731
+    out = ["# Readout ledger", "",
+           f"QA EM/F1 real / shuffled / zeroed. Floor: base model without memory; pass = real F1 >= floor F1 + {NOISE_F1}.",
+           "",
+           "| name | config diff | QA n | real EM/F1 | shuffled EM/F1 | zeroed EM/F1 | ÷ control F1 | floor F1 | floor pass "
+           "| cloze recall | length ratio | answer recall | no-memory KL | step time | wall time | status | rationale |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        diff = ", ".join(f"{k}={v}" for k, v in r["config_diff"].items()) or "-"
+        qa = r["qa"]
+        cells = [f"{qa[c]['em']:.3f}/{qa[c]['f1']:.3f}" if qa else "-" for c in ("real", "shuffled", "zeroed")]
+        fp = "-" if r["floor_passed"] is None else "PASS" if r["floor_passed"] else "FAIL"
+        out.append(" | ".join([f"| {r['name']}", diff, "-" if r["qa_n"] is None else str(r["qa_n"]), *cells,
+                               f(r["over_control_f1"]), f(r["floor_f1"]), fp, f(r["cloze_recall"]),
+                               f(r.get("length_ratio")), f(r.get("answer_recall")), f(r.get("no_memory_kl")),
+                               "-" if r.get("step_secs") is None else f"{r['step_secs']:.1f} s",
+                               f"{r['wall_s'] / 3600:.2f} h", r["status"], r["rationale"] or "-"]) + " |")
+    return "\n".join(out)
+
+
+def append_ledger(ledger_dir, row: dict) -> None:
+    """Appends row to ledger.jsonl and rewrites ledger.md from all rows."""
+    d = Path(ledger_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "ledger.jsonl", "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+    (d / "ledger.md").write_text(ledger_markdown(read_ledger(d)) + "\n")
+
+
+def read_ledger(ledger_dir) -> list[dict]:
+    f = Path(ledger_dir) / "ledger.jsonl"
+    return [json.loads(l) for l in f.read_text().splitlines() if l] if f.exists() else []

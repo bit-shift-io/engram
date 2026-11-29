@@ -122,7 +122,7 @@ def evaluate_qa(eng, examples: list[dict], max_new_tokens: int = 32, zero_shot: 
     ctrl = eng._control("answer", 1)
     preds = {c: [] for c in CONDITIONS}
     for i, e in enumerate(examples):
-        q = e["question"].reshape(1, -1)
+        q = eng.question_ids(e["question"]).reshape(1, -1)
         for c, m in (("real", mems[i]), ("shuffled", mems[other[i]]),
                      ("zeroed", torch.zeros_like(mems[i]))):
             ids = eng.decoder.generate(m, ctrl, max_new_tokens, eng.eos_id, question_ids=q)

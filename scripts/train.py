@@ -32,10 +32,13 @@ def main(argv=None) -> None:
     if cfg.device == "cpu":
         torch.set_num_threads(cfg.num_threads)
     model, tok = load_base_model(cfg)
-    train_chunks = load_chunks(cfg, tok, "train", cfg.train_samples)
+    # <full> chunks are drawn only when some share of draws reaches them (cloze also reuses them)
+    needs_full = cfg.answer_ratio < 1.0 and cfg.full_ratio > 0.0
+    train_chunks = (load_chunks(cfg, tok, "train", cfg.train_samples) if needs_full
+                    else torch.zeros(0, cfg.chunk_size, dtype=torch.long))
     val_chunks = load_chunks(cfg, tok, "validation", cfg.val_samples)
     terse_train = terse_val = None
-    if cfg.full_ratio < 1.0:
+    if (cfg.full_ratio < 1.0 and cfg.answer_ratio < 1.0) or cfg.multi_full_ratio > 0:
         terse_train = load_terse_examples(cfg, tok, "train", cfg.terse_train_samples)
         terse_val = load_terse_examples(cfg, tok, "validation", cfg.terse_val_samples)
     answer_train = answer_val = cloze_dev = None

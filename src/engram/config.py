@@ -33,6 +33,13 @@ class Config:
     # True: a learned vector per control flag added to every decoder layer's residual stream at
     # control + target positions, so the density flag is present at every step (not one token).
     control_vectors: bool = False
+    # True: instruction text replaces the <full>/<terse>/<answer> control tokens in training and
+    # eval (the tokens stay registered so ids and old checkpoints are unchanged). Incompatible with
+    # control_vectors. prompt_answer wraps the question: "{question}" marks where it goes.
+    task_prompts: bool = False
+    prompt_full: str = "Write out the full text.\n"
+    prompt_terse: str = "Give a brief summary.\n"
+    prompt_answer: str = "Question: {question}\nAnswer:"
     # subtract a running per-slot mean from encoder hidden states before projecting to memory
     center_memory: bool = False
     # memory slot i += RMS-scaled mean input embedding of chunk tokens [i*C/K, (i+1)*C/K)
@@ -68,6 +75,9 @@ class Config:
     val_interval: int = 100
     ckpt_interval: int = 200
     num_threads: int = 6  # physical cores; used when device is cpu
+    # "all": keep every checkpoint; "final_best": after each save keep only the latest checkpoint
+    # and the one with the lowest val_loss (scripts/experiment.py uses this)
+    ckpt_retention: str = "all"
     resume: str = ""  # path to a checkpoint .pt to resume from
     # Stage 2 (defaults keep Stage 1 behaviour)
     init_from: str = ""  # checkpoint .pt to load params from (fresh optimizer and step)
@@ -81,6 +91,10 @@ class Config:
     max_summary_tokens: int = 64
     # Stage 3: fraction of all micro-batches that are <answer> (SQuAD); full_ratio splits the rest
     answer_ratio: float = 0.0
+    # No-memory replay: fraction of <answer> micro-batches run with zeroed memory, whose loss is
+    # no_memory_kl_weight * KL(frozen base || decoder) on the answer positions (0 = off)
+    no_memory_ratio: float = 0.0
+    no_memory_kl_weight: float = 1.0
     qa_dataset: str = "rajpurkar/squad"
     qa_train_samples: int = 0
     qa_val_samples: int = 0
@@ -116,4 +130,43 @@ def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> Co
     for key in ("lora_targets", "memory_mask_dims"):
         if key in data:
             data[key] = tuple(data[key])
-    return replace(Config(), **data)
+    cfg = replace(Config(), **data)
+    validate(cfg)
+    return cfg
+
+
+# fractions of a draw; each is nested inside the share left by the one before it, so none must sum
+# with another (see MixedSampler / ClozeSampler), but each must lie in [0, 1]
+RATIOS = ("answer_ratio", "full_ratio", "multi_full_ratio", "squad_full_ratio", "cloze_ratio",
+          "squad_cloze_ratio", "squad_recon_share", "decoder_input_dropout", "no_memory_ratio")
+# ratio > 0 -> the sample count that ratio draws from must be > 0
+RATIO_NEEDS = {"answer_ratio": "qa_train_samples", "squad_cloze_ratio": "qa_train_samples",
+               "squad_full_ratio": "qa_train_samples", "squad_recon_share": "qa_train_samples",
+               "multi_full_ratio": "terse_train_samples"}
+POSITIVE = ("steps", "batch_size", "grad_accum", "val_interval", "ckpt_interval", "chunk_size", "k")
+CKPT_RETENTION = ("all", "final_best")
+
+
+def validate(cfg: Config) -> None:
+    """Raises ValueError listing every impossible value, so a bad config fails before training."""
+    errors = [f"{r}={getattr(cfg, r)} outside [0, 1]" for r in RATIOS if not 0.0 <= getattr(cfg, r) <= 1.0]
+    errors += [f"{r}={getattr(cfg, r)} needs {n} > 0" for r, n in RATIO_NEEDS.items()
+               if getattr(cfg, r) > 0 and getattr(cfg, n) <= 0]
+    if cfg.full_ratio < 1.0 and cfg.answer_ratio < 1.0 and cfg.terse_train_samples <= 0:
+        errors.append(f"full_ratio={cfg.full_ratio} < 1 needs terse_train_samples > 0")
+    if cfg.no_memory_ratio > 0 and cfg.answer_ratio <= 0:
+        errors.append(f"no_memory_ratio={cfg.no_memory_ratio} needs answer_ratio > 0 (it replays <answer> batches)")
+    if cfg.no_memory_kl_weight < 0:
+        errors.append(f"no_memory_kl_weight={cfg.no_memory_kl_weight} must be >= 0")
+    errors += [f"{p}={getattr(cfg, p)} must be > 0" for p in POSITIVE if getattr(cfg, p) <= 0]
+    if cfg.ckpt_retention not in CKPT_RETENTION:
+        errors.append(f"ckpt_retention={cfg.ckpt_retention!r} not one of {CKPT_RETENTION}")
+    if cfg.task_prompts:
+        if cfg.control_vectors:
+            errors.append("task_prompts=True needs control_vectors=False")
+        if cfg.prompt_answer.count("{question}") != 1:
+            errors.append(f"prompt_answer={cfg.prompt_answer!r} needs exactly one {{question}}")
+        errors += [f"{p} must not be empty" for p in ("prompt_full", "prompt_terse")
+                   if not getattr(cfg, p).strip()]
+    if errors:
+        raise ValueError("Invalid config: " + "; ".join(errors))

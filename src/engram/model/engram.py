@@ -33,7 +33,14 @@ class Engram(nn.Module):
                                input_dropout=cfg.decoder_input_dropout, dropout_id=self.eos_id,
                                memory_adapter_rank=cfg.decoder_memory_adapter_rank,
                                control_token_ids=(list(self.control_ids.values())
-                                                  if cfg.control_vectors else None))
+                                                  if cfg.control_vectors else None),
+                               text_prefix=cfg.task_prompts)
+        if cfg.task_prompts:  # instruction text in place of the control token
+            ask, tail = cfg.prompt_answer.split("{question}")
+            tok = lambda s: tokenizer(s, add_special_tokens=False).input_ids  # noqa: E731
+            self.prompt_ids = {"full": tok(cfg.prompt_full), "terse": tok(cfg.prompt_terse),
+                               "answer": tok(ask)}
+            self.answer_suffix = torch.tensor(tok(tail), dtype=torch.long)
         self.to(cfg.device)
 
     def trainable_parameters(self):
@@ -43,8 +50,20 @@ class Engram(nn.Module):
         return self.encoder(input_ids.to(self.cfg.device))
 
     def _control(self, density: str, batch: int) -> torch.Tensor:
+        """[B, P] decoder prefix ids after memory: the control token, or (task_prompts) the
+        instruction text."""
+        if self.cfg.task_prompts:
+            ids = torch.tensor(self.prompt_ids[density], dtype=torch.long, device=self.cfg.device)
+            return ids.reshape(1, -1).expand(batch, -1)
         tid = self.control_ids[f"<{density}>"]
         return torch.full((batch, 1), tid, dtype=torch.long, device=self.cfg.device)
+
+    def question_ids(self, question: torch.Tensor) -> torch.Tensor:
+        """The <answer> question as the decoder reads it: with task_prompts, followed by the
+        template text after {question} (e.g. "\\nAnswer:")."""
+        if not self.cfg.task_prompts:
+            return question
+        return torch.cat([question, self.answer_suffix.to(question.device)], dim=-1)
 
     def loss(self, chunk_ids: torch.Tensor, density: str = "full") -> torch.Tensor:
         """Reconstruction loss: encode chunks, decode them back followed by EOS."""
@@ -59,16 +78,27 @@ class Engram(nn.Module):
         """Loss over multi-chunk examples {chunks [n_i, C], target [T_i], density} (<terse>
         summaries or <full> article reconstruction); memory and
         targets are right-padded and masked so variable chunk counts batch together."""
+        args = self.terse_inputs(examples, memory_transform)
+        return self.decoder.loss(*args)
+
+    def terse_inputs(self, examples: list[dict], memory_transform=None, zero_memory: bool = False):
+        """Decoder inputs (memory, control, target, mmask, tmask, lmask) for `terse_loss`.
+        zero_memory: skip the encoder and feed all-zero memory (no-memory replay)."""
         dev, k = self.cfg.device, self.cfg.k
         counts = [len(e["chunks"]) for e in examples]
         flat = torch.cat([e["chunks"] for e in examples]).to(dev)
-        mem = self.encode(flat.reshape(1, -1))[0].reshape(len(flat), k, -1)
+        if zero_memory:
+            mem = torch.zeros(len(flat), k, self.hidden_size, device=dev)
+        else:
+            mem = self.encode(flat.reshape(1, -1))[0].reshape(len(flat), k, -1)
         b, m = len(examples), max(counts) * k
         memory = mem.new_zeros(b, m, mem.shape[-1])
         mmask = torch.zeros(b, m, dtype=torch.long, device=dev)
         # <answer> examples: decoder input [memory][<answer>][question][answer]; the question is
         # attended (and flagged) but excluded from the loss.
-        seqs = [torch.cat([e["question"], e["target"]]) if "question" in e else e["target"]
+        # (cloze examples carry a "question" too, under the <full> prompt: no answer suffix)
+        seqs = [torch.cat([self.question_ids(e["question"]) if e["density"] == "answer" else e["question"],
+                           e["target"]]) if "question" in e else e["target"]
                 for e in examples]
         t = max(len(s) for s in seqs)
         target = torch.full((b, t), self.eos_id, dtype=torch.long, device=dev)
@@ -85,7 +115,7 @@ class Engram(nn.Module):
         if memory_transform is not None:  # memory-necessity eval: shuffled / zeroed memory
             memory = memory_transform(memory)
         density = examples[0]["density"]
-        return self.decoder.loss(memory, self._control(density, b), target, mmask, tmask, lmask)
+        return memory, self._control(density, b), target, mmask, tmask, lmask
 
     def tokenize_chunks(self, text: str) -> torch.Tensor:
         """Token ids [1, N*chunk_size], right-padded with EOS to a whole number of chunks."""

@@ -23,3 +23,8 @@
 - **Aligned recall** — cloze recall counting a blank only when the segment in its own position matches. The gap to cloze recall is placement, not storage.
 - **Density stage** — training that teaches `<full>` and `<terse>` from one memory (Stage 2, or Stage A from the SQuAD cloze checkpoint). Not QA training.
 - **Fact gate** — check after a density stage that memory still stores facts: cloze recall and the real-minus-zeroed cloze loss gap above thresholds. Failing it stops the pipeline; length bands only warn.
+- **Prompt-based task** — a task asked for with instruction text ("Give a brief summary.") instead of a control token. Replaces `<full>`/`<terse>` density for readout work.
+- **No-memory replay** — training batches with zeroed memory, pulled toward the frozen base model's output. Protects the base model's own knowledge. Not memory ablation, which is eval-only.
+- **Base-model floor** — QA F1 of the base model with no memory (0.196 on SQuAD n=200). Memory QA below it means memory makes answers worse.
+- **Experiment ledger** — one row per readout experiment: config diff, fixed eval suite results, status, rationale. The record an autonomous loop resumes from.
+- **Lever** — one config key the autonomous loop may vary. Implemented and smoke-tested before the run; never new code mid-run.

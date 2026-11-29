@@ -67,3 +67,21 @@ def test_mixed_sampler_answer_share():
                for k, b in kinds if k == "answer")
     assert abs(names.count("answer") / 2000 - 0.5) < 0.04
     assert abs(names.count("terse") / 2000 - 0.25) < 0.04
+
+
+def test_zero_ratio_tasks_never_appear_in_batches():
+    from engram.data.cloze import ClozeSampler
+    from engram.data.mixed import MixedSampler
+    from engram.data.qa import make_qa_example
+
+    tok = make_tiny_tokenizer()
+    qa = [make_qa_example(tok, "w1 w2", "w3", "w4", 8, 4) for _ in range(5)]
+    gen = torch.Generator().manual_seed(0)
+    s = MixedSampler(torch.zeros(0, 8, dtype=torch.long), None, 0.0, 2, gen,
+                     answer=qa, answer_ratio=1.0)
+    s = ClozeSampler(s, 0.0, gen, None, 0.0, 2)
+    assert {s.next()[0] for _ in range(200)} == {"answer"}
+    gen = torch.Generator().manual_seed(0)
+    s = MixedSampler(torch.zeros(4, 8, dtype=torch.long), None, 1.0, 2, gen,
+                     answer=qa, answer_ratio=0.0)
+    assert {s.next()[0] for _ in range(200)} == {"full"}

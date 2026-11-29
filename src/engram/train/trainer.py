@@ -25,7 +25,7 @@ from engram.eval.qa import evaluate_qa
 from engram.eval.recall import evaluate_recall
 from engram.eval.report import load_control_result, stage3_gates, stage3_markdown
 from engram.model.decoder import fact_weights
-from engram.train.losses import reconstruction_loss, validation_loss
+from engram.train.losses import no_memory_kl, reconstruction_loss, validation_loss
 
 
 def lr_at(step: int, cfg: Config) -> float:
@@ -199,6 +199,9 @@ def train(eng, cfg: Config, train_chunks: torch.Tensor, val_chunks: torch.Tensor
         metrics.flush()
 
     last_val = None
+    # no-memory replay draws use their own generator, so ratio 0 leaves the sampler stream unchanged
+    replay_gen = torch.Generator().manual_seed(cfg.seed + 7919 + start)
+    since_val = {"secs": 0.0, "steps": 0, "kl": 0.0, "n_kl": 0}
     for step in range(start, cfg.steps):
         t0 = time.time()
         for g in opt.param_groups:
@@ -206,15 +209,28 @@ def train(eng, cfg: Config, train_chunks: torch.Tensor, val_chunks: torch.Tensor
         opt.zero_grad()
         total, counts = 0.0, {"full": 0, "multi": 0, "squad_full": 0, "terse": 0, "answer": 0, "cloze": 0,
                                   "squad_cloze": 0}
+        kls = []
         for _ in range(cfg.grad_accum):
             density, batch = sampler.next()
             counts[density] += 1
-            loss = _batch_loss(eng, density, batch) / cfg.grad_accum
+            if (density == "answer" and cfg.no_memory_ratio > 0
+                    and float(torch.rand((), generator=replay_gen)) < cfg.no_memory_ratio):
+                kl = no_memory_kl(eng, batch)
+                kls.append(float(kl))
+                loss = cfg.no_memory_kl_weight * kl / cfg.grad_accum
+            else:
+                loss = _batch_loss(eng, density, batch) / cfg.grad_accum
             loss.backward()
             total += float(loss)
         gnorm = float(torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm))
-        opt.step()
         n = step + 1
+        if not (math.isfinite(total) and math.isfinite(gnorm)):
+            # no optimizer step and no checkpoint: the last saved checkpoint stays the last good one
+            reason = f"non-finite train loss {total} / grad norm {gnorm} at step {n}"
+            (run_dir / "diverged.json").write_text(json.dumps({"step": n, "reason": reason}, indent=2))
+            log(step=n, diverged=reason)
+            break
+        opt.step()
         extra = {}
         if len(opt.param_groups) > 1:
             extra = {"encoder_lr": opt.param_groups[0]["lr"]}
@@ -222,11 +238,24 @@ def train(eng, cfg: Config, train_chunks: torch.Tensor, val_chunks: torch.Tensor
             extra["n_cloze"] = counts["cloze"]
         if cfg.squad_cloze_ratio > 0:
             extra["n_squad_cloze"] = counts["squad_cloze"]
+        if cfg.no_memory_ratio > 0:
+            extra["n_no_memory"] = len(kls)
+            if kls:
+                extra["no_memory_kl"] = sum(kls) / len(kls)
+                since_val["kl"] += sum(kls)
+                since_val["n_kl"] += len(kls)
+        secs = time.time() - t0
+        since_val["secs"] += secs
+        since_val["steps"] += 1
         log(step=n, train_loss=total, lr=opt.param_groups[-1]["lr"], grad_norm=gnorm,
             n_full=counts["full"], n_multi=counts["multi"], n_squad_full=counts["squad_full"], n_terse=counts["terse"],
-            n_answer=counts["answer"], secs=time.time() - t0, **extra)
+            n_answer=counts["answer"], secs=secs, **extra)
         if n % cfg.val_interval == 0 or n == cfg.steps:
-            row = {"val_loss": validation_loss(eng, val_chunks, cfg.batch_size)}
+            row = {"val_loss": validation_loss(eng, val_chunks, cfg.batch_size),
+                   "step_secs": since_val["secs"] / since_val["steps"]}
+            if since_val["n_kl"]:
+                row["no_memory_kl"] = since_val["kl"] / since_val["n_kl"]
+            since_val = {"secs": 0.0, "steps": 0, "kl": 0.0, "n_kl": 0}
             if terse_val:
                 row["terse_val_loss"] = _terse_val_loss(eng, terse_val, cfg.batch_size)
                 if multi:
@@ -254,6 +283,8 @@ def train(eng, cfg: Config, train_chunks: torch.Tensor, val_chunks: torch.Tensor
         stop = _early_stop(cfg, n, last_val if n % cfg.val_interval == 0 or n == cfg.steps else None)
         if n % cfg.ckpt_interval == 0 or n == cfg.steps or stop:
             save_checkpoint(eng, opt, n, run_dir / f"ckpt-{n}.pt")
+            if cfg.ckpt_retention == "final_best":
+                prune_checkpoints(run_dir)
         if stop:
             (run_dir / "eval").mkdir(exist_ok=True)
             (run_dir / "eval" / "early_stop.json").write_text(json.dumps(stop, indent=2))
@@ -262,6 +293,22 @@ def train(eng, cfg: Config, train_chunks: torch.Tensor, val_chunks: torch.Tensor
     if cfg.val_gen_samples and answer_val and last_val:
         _write_gates(run_dir, last_val, load_control_result(cfg.text_qa_result))
     return run_dir
+
+
+def prune_checkpoints(run_dir: Path) -> None:
+    """Keep the latest checkpoint (resume point / final) and the one whose step has the lowest
+    val_loss in metrics.jsonl; delete the rest. Stateless, so it is safe across resumes."""
+    cks = {int(p.stem.split("-")[1]): p for p in run_dir.glob("ckpt-*.pt")}
+    if not cks:
+        return
+    keep = {max(cks)}
+    vals = [json.loads(l) for l in (run_dir / "metrics.jsonl").read_text().splitlines() if "val_loss" in l]
+    vals = [r for r in vals if r["step"] in cks]
+    if vals:
+        keep.add(min(vals, key=lambda r: r["val_loss"])["step"])
+    for s, p in cks.items():
+        if s not in keep:
+            p.unlink()
 
 
 def _early_stop(cfg: Config, n: int, row: dict | None) -> dict | None:

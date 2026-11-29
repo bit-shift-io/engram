@@ -13,7 +13,7 @@ class MixedSampler:
         squad_ratio: fraction of <full> draws taken from squad_full (whole SQuAD paragraphs),
         checked before multi_ratio, which then splits the remaining <full> draws.
         answer_ratio: fraction of all draws that are <answer> examples; full_ratio splits the rest."""
-        if full_ratio < 1.0 and not terse_examples:
+        if full_ratio < 1.0 and answer_ratio < 1.0 and not terse_examples:
             raise ValueError("full_ratio < 1 needs terse examples")
         self.full, self.terse = full_chunks, terse_examples or []
         self.full_ratio, self.batch_size, self.gen = full_ratio, batch_size, generator

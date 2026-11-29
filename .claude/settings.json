@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pgrep -fl '[s]cripts/experiment.py')",
+      "Bash(HF_HOME=$PWD/.hf HF_HUB_OFFLINE=1 nohup caffeinate -i .venv/bin/python scripts/experiment.py:*)",
+      "Bash(bash scripts/smoke_levers.sh:*)",
+      "Read(runs/readout/**)",
+      "Write(runs/readout/loop.json)",
+      "Write(runs/readout/final_report.md)",
+      "Write(configs/readout/**)",
+      "Edit(configs/readout/**)"
+    ],
+    "deny": [
+      "Edit(configs/readout/base.yaml)",
+      "Write(configs/readout/base.yaml)"
+    ]
+  }
+}

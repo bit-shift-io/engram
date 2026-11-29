@@ -465,3 +465,36 @@ def test_fact_gate_fails_on_either_fact_check_regardless_of_length():
     assert fact_gate(_cl(0.12, 2.0, 4.0), ok, {})["facts_passed"] is False
     g = fact_gate(_cl(0.5, 2.0, 3.4), ok, {})
     assert g["facts_passed"] is False and g["length_warnings"] == []
+
+
+def test_nan_loss_stops_run_and_records_divergence(tmp_path):
+    cfg = cfg_for(tmp_path, lr=float("inf"), steps=5)
+    tr, va = data()
+    run = train(build(cfg), cfg, tr, va)
+    d = json.loads((run / "diverged.json").read_text())
+    assert d["step"] < 5 and "loss" in d["reason"]
+    assert not list(run.glob("ckpt-*.pt"))
+
+
+def test_final_best_retention_keeps_latest_and_lowest_val_checkpoint(tmp_path):
+    cfg = cfg_for(tmp_path, steps=6, val_interval=1, ckpt_interval=1, ckpt_retention="final_best")
+    tr, va = data()
+    run = train(build(cfg), cfg, tr, va)
+    rows = [json.loads(l) for l in (run / "metrics.jsonl").read_text().splitlines()]
+    best = min((r for r in rows if "val_loss" in r), key=lambda r: r["val_loss"])["step"]
+    assert {p.name for p in run.glob("ckpt-*.pt")} == {"ckpt-6.pt", f"ckpt-{best}.pt"}
+
+
+def test_answer_only_run_trains_with_no_full_or_terse_data(tmp_path):
+    from engram.data.qa import make_qa_example
+
+    tok = make_tiny_tokenizer()
+    qa = [make_qa_example(tok, " ".join(f"w{(i + j) % 60}" for j in range(4 + 7 * i)),
+                          f"w{40 + i} w50", f"w{i + 2}", 8, 4) for i in range(4)]
+    cfg = cfg_for(tmp_path, answer_ratio=1.0, full_ratio=0.0, terse_train_samples=0)
+    empty = torch.zeros(0, 8, dtype=torch.long)
+    run = train(build(cfg), cfg, empty, data()[1], answer_train=qa, answer_val=qa[:2])
+    rows = [json.loads(l) for l in (run / "metrics.jsonl").read_text().splitlines()]
+    steps = [r for r in rows if "train_loss" in r]
+    assert all(math.isfinite(r["train_loss"]) for r in steps)
+    assert all(r["n_answer"] > 0 and r["n_full"] == r["n_terse"] == r["n_multi"] == 0 for r in steps)

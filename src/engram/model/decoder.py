@@ -113,11 +113,28 @@ def fact_weights(token_losses: torch.Tensor, mask: torch.Tensor, cap: float) -> 
     return w
 
 
+def _refuse_exact_zero_memory(memory: torch.Tensor, memory_mask) -> None:
+    """Exactly-zero memory gives a finite forward pass but NaN gradients through SmolLM2, which
+    otherwise surfaces steps later as an unexplained divergence. Evals (no grad) are unaffected."""
+    if not torch.is_grad_enabled() or memory.numel() == 0:
+        return
+    nonzero = memory.ne(0).any(-1)  # [B, M]
+    if memory_mask is not None:
+        nonzero = nonzero | memory_mask.eq(0)  # padded slots are zero by design
+    if not nonzero.any(-1).all():
+        raise ValueError("decoder got exactly-zero memory with gradients enabled: this gives NaN "
+                         "gradients in SmolLM2. Add engram.train.losses.ZERO_MEMORY_EPS (or mask "
+                         "the memory out) for training, or run under torch.no_grad() for evals.")
+
+
 class Decoder(nn.Module):
     def __init__(self, model, control, use_lora: bool = True, input_dropout: float = 0.0,
                  dropout_id: int = 0, memory_adapter_rank: int = 0,
-                 control_token_ids: list[int] | None = None):
+                 control_token_ids: list[int] | None = None, text_prefix: bool = False):
+        """text_prefix: the ids after memory are instruction text (base embeddings), not control
+        tokens (task_prompts)."""
         super().__init__()
+        self.text_prefix = text_prefix
         self.mem_adapter = MemoryKVAdapter(model, memory_adapter_rank) if memory_adapter_rank else None
         self.ctrl_vec = ControlVectors(model, control_token_ids) if control_token_ids else None
         # Training only: replace this fraction of teacher-forced target *inputs* (labels kept) by
@@ -146,7 +163,8 @@ class Decoder(nn.Module):
         return None if self.ctrl_vec is None else self.ctrl_vec.flag_index(control_ids[:, 0])
 
     def _prefix(self, memory: torch.Tensor, control_ids: torch.Tensor) -> torch.Tensor:
-        return torch.cat([memory, self.control(control_ids)], dim=1)
+        embed = self.model.get_input_embeddings() if self.text_prefix else self.control
+        return torch.cat([memory, embed(control_ids)], dim=1)
 
     def _run(self, x: torch.Tensor, labels=None, attention_mask=None):
         # Default position ids start at 0, at the first memory vector.
@@ -192,6 +210,7 @@ class Decoder(nn.Module):
 
     def _forward(self, memory, control_ids, target_ids, memory_mask, target_mask, label_mask,
                  use_labels: bool):
+        _refuse_exact_zero_memory(memory, memory_mask)
         prefix = self._prefix(memory, control_ids)
         inp = target_ids
         if self.training and self.input_dropout > 0:
