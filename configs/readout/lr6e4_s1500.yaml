@@ -1,0 +1,47 @@
+# lr6e4.yaml with steps 500 -> 1500 (readout loop: steps lever).
+model_name: HuggingFaceTB/SmolLM2-135M
+device: cpu
+chunk_size: 128
+k: 16
+seed: 0
+run_dir: runs/readout
+init_from: runs/squad_cloze/train/20261127-163240/ckpt-2000.pt
+dataset: wikitext
+dataset_config: wikitext-103-raw-v1
+train_samples: 2000
+val_samples: 64
+lr: 0.0006
+encoder_lr_scale: 0.33
+cloze_ratio: 0.0
+squad_cloze_ratio: 0.0
+squad_cloze_val_max: 100
+fact_weighting: true
+val_recall_samples: 0
+answer_ratio: 1.0
+full_ratio: 0.0
+multi_full_ratio: 0.0
+terse_dataset: EdinburghNLP/xsum
+terse_train_samples: 0
+terse_val_samples: 0
+qa_dataset: rajpurkar/squad
+qa_train_samples: 4000
+qa_val_samples: 40
+max_chunks: 4
+max_summary_tokens: 64
+val_gen_samples: 8
+val_max_full_tokens: 0
+steps: 1500
+batch_size: 4
+grad_accum: 2
+warmup_steps: 20
+val_interval: 100
+ckpt_interval: 100
+decoder_lora: true
+decoder_memory_adapter_rank: 8
+control_vectors: false
+task_prompts: true
+prompt_full: "Write out the full text.\n"
+prompt_terse: "Give a brief summary.\n"
+prompt_answer: "Question: {question}\nAnswer:"
+no_memory_ratio: 0.3
+no_memory_kl_weight: 1.0
