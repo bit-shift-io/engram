@@ -13,3 +13,4 @@
 - [fact-qa-stages-result](fact-qa-stages-result.md) — Stage A+B from SQuAD cloze ckpt: facts kept (gate pass, recall 0.133) but QA only 0.26× control, `<full>` collapsed to terse length
 - [smoke-runs-and-eval-sizes](smoke-runs-and-eval-sizes.md) — smoke shrinks steps and eval n only to cached sizes (QA 40/200); runs_smoke_*/ is gitignored; in-training QA checks too small to judge
 - [qa-n200-noise-and-decoder-lora](qa-n200-noise-and-decoder-lora.md) — QA F1 gaps < 0.03 at n=200 are noise; Stage B already trained decoder LoRA, not a new lever
+- [zero-memory-nan-grads](zero-memory-nan-grads.md) — exactly-zero memory gives NaN grads through SmolLM2 (finite forward); train with ZERO_MEMORY_EPS or mask out; Decoder refuses it under grad; evals under no_grad fine
