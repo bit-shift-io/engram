@@ -12,7 +12,10 @@ sleep, so always run under `caffeinate -i`.
 - No code edits, and no edits to `configs/readout/base.yaml` or the eval suite. If a lever you need is
   not a config key, stop and write that up in the final report.
 - Out of scope: `<full>`/`<terse>` control tokens or control vectors for length, splitting memory or
-  adapters per task, larger models, K=32, GPU.
+  adapters per task, larger models, GPU.
+- `k` and `decoder_memory_adapter_rank` may go above the `init_from` checkpoint's 16 and 8. Loading copies
+  the checkpoint into the leading slots/rank; new adapter rank starts as a no-op, new query slots start
+  untrained. Smaller values than the checkpoint still crash: never lower them.
 
 ## Files
 - Ledger: `runs/readout/ledger.jsonl` (machine) and `runs/readout/ledger.md` (table). One row per experiment.
@@ -43,21 +46,45 @@ sleep, so always run under `caffeinate -i`.
 - `task_prompts: true` with `prompt_full`, `prompt_terse`, `prompt_answer` (exactly one `{question}`);
   needs `control_vectors: false` (`task_prompts.yaml`).
 - `no_memory_ratio` (0-1), `no_memory_kl_weight` (`no_memory_replay.yaml`).
-- `lr`, `encoder_lr_scale`, `steps`, `decoder_memory_adapter_rank`.
+- `lr`, `encoder_lr_scale`, `steps`, `decoder_memory_adapter_rank`, `k`.
+- `qa_train_samples` (training-set size). Cached offline: 4000 and 16000 only. Any other value needs a
+  first download with network, so the loop must not pick one.
 - `combined.yaml`: answer-only + prompts + no-memory replay.
+- `lr6e4_s1500.yaml`: round 1 best (F1 0.248, cloze 0.046). Round 2 configs all build on it.
+
+## Round 2 queue (run in this order, before choosing from the menu)
+Round 1 (2026-11-29, `runs/readout/final_report.round1.md`): only 500 -> 1500 steps beat noise (+0.049),
+and that run also doubled lr. Each 1500-step run takes ~3 h; the runner budgets ~4.7 h from the slowest
+ledger step time.
+1. `rank32_s1500` - adapter rank 8 -> 32. Tests whether the decoder's read of memory is the bottleneck.
+   Improved = real F1 >= 0.278.
+2. `k32_s1500` - K 16 -> 32. Tests whether memory capacity is the bottleneck. From-scratch K=32 runs
+   stalled before (`docs/memory/k32-fails-with-extra-objectives.md`); if real <= shuffled F1, record it
+   as "new slots not learned", not as "K does not help".
+3. `qa16k_s1500` - 4000 -> 16000 SQuAD training questions. In round 1's best run, train answer loss fell
+   1.35 -> 0.80 while held-out answer loss stayed flat at ~1.38 from step 100: it memorised the 4000
+   questions (~3 passes). 16000 is under one pass. Tests whether data, not steps, is the limit.
+4. `s1500` - lr back to 3e-4 at 1500 steps. Separates the steps effect from the lr change. Within 0.03
+   of 0.248 means steps did the work and lr 6e-4 is not needed.
+5. `sqcloze10_s1500` - 10% SQuAD cloze draws. Goal: cloze recall >= 0.13 with real F1 within 0.03 of
+   0.248. Steps run slower with cloze batches.
+Five runs take ~15-16 h, so the runner may refuse the last one as over budget; that is the normal stop.
+After the queue: if a lever improved, combine it with the other improved levers in one config. If time
+remains for nothing at 1500 steps, stop. Leave a 2500-3000-step run for a night of its own: at the
+runner's estimate it needs ~9.5 h of budget, so it only fits as the first run of a loop.
 Copy the nearest existing config to a new file and change only the keys the rationale names.
 
 ## One tick
 1. If `pgrep -fl '[s]cripts/experiment.py'` finds a process, an experiment is running: print its name and
    last log line, and end the tick. (The `[s]` keeps pgrep from matching the shell that runs it.)
 2. If `runs/readout/loop.json` is missing, write it with `started` = now and `deadline` = now + 18 h.
-3. Read `runs/readout/ledger.md`. If a directory `runs/readout/<name>/` has no ledger row (a kill during
+3. Read `runs/readout/ledger.md`. Ignore directories whose name starts with `_` (archived crashes). If a directory `runs/readout/<name>/` has no ledger row (a kill during
    training leaves no `state.json`; a kill during eval leaves one without `status`), it was interrupted: restart it with the same command (same `--name`, same config). It resumes
    from its last checkpoint; a finished experiment is a no-op. Then end the tick.
 4. Check the stop rules below. If one holds, write the final report and stop the loop.
-5. Pick the next config (first run: `ablation_answer_only.yaml`, then `task_prompts.yaml`,
-   `no_memory_replay.yaml`, `combined.yaml` as baselines; after that, choose from the lever menu using the
-   ledger and the ablation rule). Write it to `configs/readout/<name>.yaml` if it is new.
+5. Pick the next config: the first entry of the Round 2 queue with no ledger row; once the queue is done,
+   choose from the lever menu using the ledger and the ablation rule. (Round 1 baselines are already in
+   the ledger.) Write it to `configs/readout/<name>.yaml` if it is new.
 6. Write a rationale of 1-3 sentences: which ledger rows it builds on, which lever it changes, and what
    result would count as improved (>= 0.03 F1 above the best).
 7. Start it in the background with the deadline:

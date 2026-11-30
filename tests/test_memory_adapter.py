@@ -1,5 +1,6 @@
 """Decoder memory adapter: k/v deltas at memory positions only."""
 
+import pytest
 import torch
 
 from engram.train.trainer import load_checkpoint, save_checkpoint
@@ -84,3 +85,35 @@ def test_adapter_checkpoint_roundtrip(tiny_engram, tmp_path):
     load_checkpoint(eng2, tmp_path / "c.pt")
     for a, b in zip(eng.decoder.mem_adapter.B, eng2.decoder.mem_adapter.B):
         assert torch.equal(a, b)
+
+
+def test_rank8_checkpoint_loads_into_larger_adapter_as_same_function(tiny_engram, tmp_path):
+    small = tiny_engram(chunk_size=8, k=4, decoder_lora=False, decoder_memory_adapter_rank=2)
+    _randomise(small)
+    save_checkpoint(small, torch.optim.Adam(small.trainable_parameters()), 1, tmp_path / "c.pt")
+    big = tiny_engram(chunk_size=8, k=4, decoder_lora=False, decoder_memory_adapter_rank=6)
+    load_checkpoint(big, tmp_path / "c.pt")
+    for a_s, b_s, a_b, b_b in zip(small.decoder.mem_adapter.A, small.decoder.mem_adapter.B,
+                                  big.decoder.mem_adapter.A, big.decoder.mem_adapter.B):
+        assert torch.equal(a_b[:2], a_s) and torch.equal(b_b[:, :2], b_s)
+        assert torch.all(b_b[:, 2:] == 0)  # extra rank adds nothing until trained
+        assert a_b[2:].abs().sum() > 0  # random A so gradients reach the new B columns
+        assert torch.allclose(b_b @ a_b, b_s @ a_s)
+
+
+def test_k16_checkpoint_loads_into_larger_k(tiny_engram, tmp_path):
+    small = tiny_engram(chunk_size=8, k=4, decoder_lora=False)
+    save_checkpoint(small, torch.optim.Adam(small.trainable_parameters()), 1, tmp_path / "c.pt")
+    big = tiny_engram(chunk_size=8, k=8, decoder_lora=False)
+    fresh = big.encoder.queries.weight[4:].clone()
+    load_checkpoint(big, tmp_path / "c.pt")
+    assert torch.equal(big.encoder.queries.weight[:4], small.encoder.queries.weight)
+    assert torch.equal(big.encoder.queries.weight[4:], fresh)
+
+
+def test_other_shape_mismatch_still_fails(tiny_engram, tmp_path):
+    big = tiny_engram(chunk_size=8, k=8, decoder_lora=False)
+    save_checkpoint(big, torch.optim.Adam(big.trainable_parameters()), 1, tmp_path / "c.pt")
+    small = tiny_engram(chunk_size=8, k=4, decoder_lora=False)  # shrinking is not supported
+    with pytest.raises(RuntimeError):
+        load_checkpoint(small, tmp_path / "c.pt")

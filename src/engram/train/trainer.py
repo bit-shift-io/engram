@@ -72,6 +72,11 @@ def _may_start_fresh(name: str) -> bool:
     return name == "decoder.ctrl_vec.vec" or ("lora_" in name and ".decoder." in name)
 
 
+def _may_grow(name: str) -> bool:
+    """Params a checkpoint may fill only partly: the K query slots and the memory adapter rank."""
+    return name == "encoder.queries.weight" or name.startswith("decoder.mem_adapter.")
+
+
 def load_checkpoint(eng, path, opt=None) -> int:
     """Load trainable params (and optimizer if given); returns the saved step."""
     ck = torch.load(path)
@@ -90,9 +95,19 @@ def load_checkpoint(eng, path, opt=None) -> int:
                 if n == "decoder.ctrl_vec.vec":
                     p[v.shape[0]:].zero_()
                 continue
+            if _may_grow(n) and v.shape != p.shape and all(a <= b for a, b in zip(v.shape, p.shape)):
+                # Larger K or adapter rank than the checkpoint: copy into the leading slice and
+                # keep the fresh init elsewhere. New B columns are zero, so the loaded model
+                # computes the same function; new A rows and query slots are random so they train.
+                p[tuple(slice(0, s) for s in v.shape)].copy_(v)
+                continue
             p.copy_(v)
         bufs = dict(eng.encoder.proj.named_buffers())
-        for n, v in ck.get("proj_buffers", {}).items():
+        saved = ck.get("proj_buffers", {})
+        mean = bufs.get("mean")
+        if mean is not None and saved.get("mean") is not None and saved["mean"].shape != mean.shape:
+            saved = {}  # K changed: per-slot means don't carry over; re-seed from the first batch
+        for n, v in saved.items():
             if n in bufs:
                 bufs[n].copy_(v)
     if opt is not None:

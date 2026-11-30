@@ -10,3 +10,4 @@ metadata:
 
 - Check real vs shuffled memory early (first validation); equal losses mean the encoder is not learning.
 - Cause unknown: learning rate, initialisation, or the memory adapter with 32 slots are candidates. Diagnose before spending another overnight run on K=32.
+- Since 2026-11-30 a K=32 run can start from a K=16 checkpoint (`init_from`): the first 16 query slots load, the rest start untrained. Untested whether this avoids the stall.
